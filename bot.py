@@ -208,51 +208,53 @@ YT_RE = re.compile(
 )
 
 
-async def fetch_youtube_info(url: str) -> dict:
-    """Pega título, nome do canal e miniatura (sem precisar de chave de API)."""
-    async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
-        r = await client.get(
-            "https://www.youtube.com/oembed", params={"url": url, "format": "json"}
-        )
-        r.raise_for_status()
-        d = r.json()
+async def fetch_youtube_info(url: str, client: httpx.AsyncClient) -> dict:
+    """Pega título e nome do canal do vídeo (sem precisar de chave de API)."""
+    r = await client.get(
+        "https://www.youtube.com/oembed", params={"url": url, "format": "json"}
+    )
+    r.raise_for_status()
+    d = r.json()
     return {
         "url": url,
         "title": d.get("title") or "Assistir no YouTube",
         "author": d.get("author_name") or "",
-        "thumb": d.get("thumbnail_url"),
     }
 
 
-def build_youtube_caption(yt: dict) -> str:
-    cap = "🎬 <b>VÍDEO NOVO NO CANAL</b>"
-    if yt["author"]:
-        cap += f"\n📺 <b>{html.escape(yt['author'])}</b>"
+def build_youtube_text(videos: list) -> str:
+    authors = []
+    for v in videos:
+        if v["author"] and v["author"] not in authors:
+            authors.append(v["author"])
+
+    head = "Vídeos novos no canal" if len(videos) > 1 else "Vídeo novo no canal"
+    if authors:
+        head += " " + " / ".join(html.escape(a) for a in authors)
+
+    lines = [f"<b>{head}</b>", ""]
+    for v in videos:
+        href = html.escape(v["url"], quote=True)
+        lines.append(f'➡️ <a href="{href}">{html.escape(v["title"])}</a>')
+    lines += [
+        "",
+        "<i>Não se esqueça de:</i>",
+        "",
+        "👍 Curtir",
+        "💬 Comentar",
+        "📲 Compartilhar",
+    ]
     if CHANNEL_TAG:
-        cap += f"\n\n📲 {html.escape(CHANNEL_TAG)}"
-    return cap
+        lines += ["", html.escape(CHANNEL_TAG)]
+    return "\n".join(lines)
 
 
-async def send_youtube_post(bot, chat_id, yt: dict):
-    title = yt["title"]
-    if len(title) > 55:
-        title = title[:54].rstrip() + "…"
-    keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(f"▶️ {title}", url=yt["url"])]])
-    caption = build_youtube_caption(yt)
-
-    if yt.get("thumb"):
-        try:
-            await bot.send_photo(
-                chat_id, yt["thumb"], caption=caption,
-                parse_mode=ParseMode.HTML, reply_markup=keyboard,
-            )
-            return
-        except Exception:  # noqa: BLE001
-            log.warning("Não consegui enviar a miniatura, enviando só texto.")
-
+async def send_youtube_post(bot, chat_id, videos: list):
     await bot.send_message(
-        chat_id, caption, parse_mode=ParseMode.HTML,
-        reply_markup=keyboard, disable_web_page_preview=True,
+        chat_id,
+        build_youtube_text(videos),
+        parse_mode=ParseMode.HTML,
+        disable_web_page_preview=True,
     )
 
 
@@ -275,8 +277,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "<code>⚫️ NOME DO LOUVOR\nCantor\n━━━━━━━━━━━━━━\nLetra...</code>\n\n"
         "Eu organizo tudo, te mostro uma prévia e, se você aprovar, publico no canal: "
         "primeiro a letra e depois o vídeo. 🎶\n\n"
-        "🎬 Para divulgar um vídeo do YouTube, é só me mandar o <b>link</b>: "
-        "eu publico com um botão com o título do vídeo.\n\n"
+        "🎬 Para divulgar vídeos do YouTube, é só me mandar o <b>link</b> "
+        "(pode mandar vários de uma vez): eu publico com o título de cada vídeo "
+        "já clicável, sem mostrar o link.\n\n"
         "Comandos: /cancelar para recomeçar.",
         parse_mode=ParseMode.HTML,
     )
@@ -313,10 +316,10 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return
     text = update.message.text
-    link = YT_RE.search(text)
-    # mensagem que é só o link (ou quase só o link) = post de vídeo do YouTube
-    if link and len(YT_RE.sub("", text).strip()) < 20:
-        await handle_youtube(update, context, link.group(0))
+    links = list(dict.fromkeys(YT_RE.findall(text)))[:10]
+    # mensagem que é só link(s) = post de vídeo(s) do YouTube
+    if links and len(YT_RE.sub("", text).strip()) < 20:
+        await handle_youtube(update, context, links)
         return
     context.user_data.pop("yt", None)
     context.user_data["lyrics"] = text
@@ -330,27 +333,36 @@ def confirm_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
-async def handle_youtube(update: Update, context: ContextTypes.DEFAULT_TYPE, url: str):
+async def handle_youtube(update: Update, context: ContextTypes.DEFAULT_TYPE, urls: list):
     msg = update.message
     data = context.user_data
     for k in ("media", "lyrics", "song", "yt"):
         data.pop(k, None)
 
     wait = await msg.reply_text("🔎 Buscando as informações do vídeo...")
-    try:
-        yt = await fetch_youtube_info(url)
-    except Exception:  # noqa: BLE001
-        log.exception("Erro ao ler o link do YouTube")
+    videos = []
+    async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
+        for url in urls:
+            try:
+                videos.append(await fetch_youtube_info(url, client))
+            except Exception:  # noqa: BLE001
+                log.exception("Erro ao ler o link do YouTube: %s", url)
+
+    if not videos:
         await wait.edit_text(
             "❌ Não consegui ler esse link do YouTube. "
             "Confira se o vídeo é público e se o link está certo."
         )
         return
 
-    data["yt"] = yt
+    data["yt"] = videos
     await wait.edit_text("👀 <b>Prévia de como vai ficar no canal:</b>", parse_mode=ParseMode.HTML)
-    await send_youtube_post(context.bot, msg.chat_id, yt)
-    await msg.reply_text("Posso publicar?", reply_markup=confirm_keyboard())
+    await send_youtube_post(context.bot, msg.chat_id, videos)
+
+    question = "Posso publicar?"
+    if len(videos) < len(urls):
+        question = f"⚠️ {len(urls) - len(videos)} link(s) não consegui ler e ficaram de fora.\n\n" + question
+    await msg.reply_text(question, reply_markup=confirm_keyboard())
 
 
 async def after_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
