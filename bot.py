@@ -10,6 +10,7 @@ import logging
 import os
 import re
 
+import httpx
 from dotenv import load_dotenv
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
@@ -179,6 +180,12 @@ def build_lyrics_messages(song: dict) -> list[str]:
 # ──────────────────────────────────────────────────────────────
 
 async def send_post(bot, chat_id, media: dict, song: dict):
+    # 1º a letra...
+    for msg in build_lyrics_messages(song):
+        await bot.send_message(
+            chat_id, msg, parse_mode=ParseMode.HTML, disable_web_page_preview=True
+        )
+    # 2º o vídeo
     caption = build_caption(song)
     if media["kind"] == "video":
         await bot.send_video(
@@ -189,10 +196,64 @@ async def send_post(bot, chat_id, media: dict, song: dict):
         await bot.send_document(
             chat_id, media["file_id"], caption=caption, parse_mode=ParseMode.HTML
         )
-    for msg in build_lyrics_messages(song):
-        await bot.send_message(
-            chat_id, msg, parse_mode=ParseMode.HTML, disable_web_page_preview=True
+
+
+# ── Link do YouTube ───────────────────────────────────────────
+
+YT_RE = re.compile(
+    r"https?://(?:www\.|m\.|music\.)?"
+    r"(?:youtube\.com/(?:watch\?\S*v=|shorts/|live/|embed/)|youtu\.be/)"
+    r"[\w\-]{6,}\S*",
+    re.IGNORECASE,
+)
+
+
+async def fetch_youtube_info(url: str) -> dict:
+    """Pega título, nome do canal e miniatura (sem precisar de chave de API)."""
+    async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
+        r = await client.get(
+            "https://www.youtube.com/oembed", params={"url": url, "format": "json"}
         )
+        r.raise_for_status()
+        d = r.json()
+    return {
+        "url": url,
+        "title": d.get("title") or "Assistir no YouTube",
+        "author": d.get("author_name") or "",
+        "thumb": d.get("thumbnail_url"),
+    }
+
+
+def build_youtube_caption(yt: dict) -> str:
+    cap = "🎬 <b>VÍDEO NOVO NO CANAL</b>"
+    if yt["author"]:
+        cap += f"\n📺 <b>{html.escape(yt['author'])}</b>"
+    if CHANNEL_TAG:
+        cap += f"\n\n📲 {html.escape(CHANNEL_TAG)}"
+    return cap
+
+
+async def send_youtube_post(bot, chat_id, yt: dict):
+    title = yt["title"]
+    if len(title) > 55:
+        title = title[:54].rstrip() + "…"
+    keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(f"▶️ {title}", url=yt["url"])]])
+    caption = build_youtube_caption(yt)
+
+    if yt.get("thumb"):
+        try:
+            await bot.send_photo(
+                chat_id, yt["thumb"], caption=caption,
+                parse_mode=ParseMode.HTML, reply_markup=keyboard,
+            )
+            return
+        except Exception:  # noqa: BLE001
+            log.warning("Não consegui enviar a miniatura, enviando só texto.")
+
+    await bot.send_message(
+        chat_id, caption, parse_mode=ParseMode.HTML,
+        reply_markup=keyboard, disable_web_page_preview=True,
+    )
 
 
 # ──────────────────────────────────────────────────────────────
@@ -209,11 +270,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("🚫 Você não tem permissão para usar este bot.")
         return
     await update.message.reply_text(
-        "🙏 <b>Paz do Senhor!</b>\n\n"
         "Envie aqui o <b>vídeo</b> do louvor e a <b>letra</b> (em qualquer ordem).\n\n"
         "A letra deve começar assim:\n"
         "<code>⚫️ NOME DO LOUVOR\nCantor\n━━━━━━━━━━━━━━\nLetra...</code>\n\n"
-        "Eu organizo tudo, te mostro uma prévia e, se você aprovar, publico no canal. 🎶\n\n"
+        "Eu organizo tudo, te mostro uma prévia e, se você aprovar, publico no canal: "
+        "primeiro a letra e depois o vídeo. 🎶\n\n"
+        "🎬 Para divulgar um vídeo do YouTube, é só me mandar o <b>link</b>: "
+        "eu publico com um botão com o título do vídeo.\n\n"
         "Comandos: /cancelar para recomeçar.",
         parse_mode=ParseMode.HTML,
     )
@@ -230,6 +293,7 @@ async def receive_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return
     msg = update.message
+    context.user_data.pop("yt", None)
     if msg.video:
         context.user_data["media"] = {"kind": "video", "file_id": msg.video.file_id}
     elif msg.document and (msg.document.mime_type or "").startswith("video/"):
@@ -248,8 +312,45 @@ async def receive_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return
-    context.user_data["lyrics"] = update.message.text
+    text = update.message.text
+    link = YT_RE.search(text)
+    # mensagem que é só o link (ou quase só o link) = post de vídeo do YouTube
+    if link and len(YT_RE.sub("", text).strip()) < 20:
+        await handle_youtube(update, context, link.group(0))
+        return
+    context.user_data.pop("yt", None)
+    context.user_data["lyrics"] = text
     await after_input(update, context)
+
+
+def confirm_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Publicar no canal", callback_data="publicar")],
+        [InlineKeyboardButton("🗑️ Cancelar", callback_data="cancelar")],
+    ])
+
+
+async def handle_youtube(update: Update, context: ContextTypes.DEFAULT_TYPE, url: str):
+    msg = update.message
+    data = context.user_data
+    for k in ("media", "lyrics", "song", "yt"):
+        data.pop(k, None)
+
+    wait = await msg.reply_text("🔎 Buscando as informações do vídeo...")
+    try:
+        yt = await fetch_youtube_info(url)
+    except Exception:  # noqa: BLE001
+        log.exception("Erro ao ler o link do YouTube")
+        await wait.edit_text(
+            "❌ Não consegui ler esse link do YouTube. "
+            "Confira se o vídeo é público e se o link está certo."
+        )
+        return
+
+    data["yt"] = yt
+    await wait.edit_text("👀 <b>Prévia de como vai ficar no canal:</b>", parse_mode=ParseMode.HTML)
+    await send_youtube_post(context.bot, msg.chat_id, yt)
+    await msg.reply_text("Posso publicar?", reply_markup=confirm_keyboard())
 
 
 async def after_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -291,11 +392,14 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if query.data == "publicar":
         data = context.user_data
-        if "media" not in data or "song" not in data:
+        if "yt" not in data and ("media" not in data or "song" not in data):
             await query.edit_message_text("⚠️ Nada para publicar. Envie o vídeo e a letra.")
             return
         try:
-            await send_post(context.bot, CHANNEL_ID, data["media"], data["song"])
+            if "yt" in data:
+                await send_youtube_post(context.bot, CHANNEL_ID, data["yt"])
+            else:
+                await send_post(context.bot, CHANNEL_ID, data["media"], data["song"])
         except Exception as e:  # noqa: BLE001
             log.exception("Erro ao publicar")
             await query.edit_message_text(
