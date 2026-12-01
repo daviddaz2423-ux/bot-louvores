@@ -5,10 +5,14 @@ Você manda o VÍDEO + a LETRA no privado do bot, ele organiza tudo
 bonitinho e (depois da sua confirmação) publica no canal.
 """
 
+import asyncio
 import html
+import json
 import logging
 import os
 import re
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
 
 import httpx
 from dotenv import load_dotenv
@@ -30,6 +34,12 @@ CHANNEL_ID = os.environ["CHANNEL_ID"]  # ex: @meucanal  ou  -1001234567890
 ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x}
 FOOTER = os.getenv("FOOTER", "Que Deus abençoe a sua vida! 🙏")
 CHANNEL_TAG = os.getenv("CHANNEL_TAG", "")  # ex: @meucanal (opcional, aparece no rodapé)
+
+# Monitor automático de canais do YouTube (separe por vírgula: @canal, link ou ID UC...)
+YT_CHANNELS = [c.strip() for c in os.getenv("YT_CHANNELS", "").split(",") if c.strip()]
+YT_CHECK_MINUTES = max(2, int(os.getenv("YT_CHECK_MINUTES", "10")))
+STATE_FILE = os.getenv("STATE_FILE", "yt_state.json")
+MAX_AGE_HOURS = 72  # ignora vídeos mais velhos que isso (evita postar coisa antiga)
 
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(message)s", level=logging.INFO
@@ -258,6 +268,196 @@ async def send_youtube_post(bot, chat_id, videos: list):
     )
 
 
+# ── Monitor automático de canais do YouTube ───────────────────
+
+ATOM = {"a": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/schemas/2015"}
+_check_lock = asyncio.Lock()
+
+
+def load_state() -> dict:
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            st = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        st = {}
+    st.setdefault("seen", [])    # vídeos já vistos/publicados
+    st.setdefault("seeded", [])  # canais já "inicializados"
+    st.setdefault("ids", {})     # @canal -> ID UC...
+    return st
+
+
+def save_state(st: dict):
+    st["seen"] = st["seen"][-2000:]
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False)
+    os.replace(tmp, STATE_FILE)
+
+
+async def resolve_channel_id(client: httpx.AsyncClient, ref: str):
+    """Aceita ID (UC...), link do canal ou @nome e devolve o ID do canal."""
+    ref = ref.strip()
+    if re.fullmatch(r"UC[\w-]{22}", ref):
+        return ref
+    m = re.search(r"/channel/(UC[\w-]{22})", ref)
+    if m:
+        return m.group(1)
+
+    if ref.startswith("http"):
+        url = ref
+    else:
+        url = "https://www.youtube.com/" + (ref if ref.startswith("@") else "@" + ref)
+    r = await client.get(
+        url,
+        headers={
+            "Accept-Language": "pt-BR,pt;q=0.9",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                          "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+            "Cookie": "SOCS=CAI; CONSENT=YES+1",
+        },
+    )
+    for pat in (
+        r'<link rel="canonical" href="https://www\.youtube\.com/channel/(UC[\w-]{22})"',
+        r'"externalId":"(UC[\w-]{22})"',
+        r'<meta itemprop="identifier" content="(UC[\w-]{22})"',
+    ):
+        m = re.search(pat, r.text)
+        if m:
+            return m.group(1)
+    return None
+
+
+async def fetch_feed(client: httpx.AsyncClient, channel_id: str):
+    r = await client.get(
+        "https://www.youtube.com/feeds/videos.xml", params={"channel_id": channel_id}
+    )
+    r.raise_for_status()
+    root = ET.fromstring(r.content)
+    author = root.findtext("a:author/a:name", default="", namespaces=ATOM)
+    items = []
+    for e in root.findall("a:entry", ATOM):
+        vid = e.findtext("yt:videoId", namespaces=ATOM)
+        if not vid:
+            continue
+        link = e.find("a:link[@rel='alternate']", ATOM)
+        href = link.get("href", "") if link is not None else ""
+        items.append({
+            "id": vid,
+            "title": e.findtext("a:title", default="", namespaces=ATOM),
+            "published": e.findtext("a:published", default="", namespaces=ATOM),
+            "short": "/shorts/" in href,
+        })
+    return author, items
+
+
+def is_recent(published: str) -> bool:
+    try:
+        dt = datetime.fromisoformat(published)
+    except ValueError:
+        return False
+    return datetime.now(timezone.utc) - dt < timedelta(hours=MAX_AGE_HOURS)
+
+
+async def check_channels(bot) -> str:
+    """Olha os canais; publica no Telegram o que for novo. Devolve um resumo."""
+    if not YT_CHANNELS:
+        return "Nenhum canal configurado (variável YT_CHANNELS)."
+
+    report = []
+    async with _check_lock:
+        state = load_state()
+        async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
+            for ref in YT_CHANNELS:
+                try:
+                    cid = state["ids"].get(ref)
+                    if not cid:
+                        cid = await resolve_channel_id(client, ref)
+                        if not cid:
+                            report.append(f"❌ {ref}: não achei o ID desse canal")
+                            continue
+                        state["ids"][ref] = cid
+
+                    author, items = await fetch_feed(client, cid)
+
+                    # 1ª vez que vê o canal: só memoriza o que já existe, não posta
+                    if cid not in state["seeded"]:
+                        state["seen"] += [i["id"] for i in items]
+                        state["seeded"].append(cid)
+                        save_state(state)
+                        report.append(f"👀 {author or ref}: monitorando (vídeos atuais ignorados)")
+                        continue
+
+                    seen = set(state["seen"])
+                    new = []
+                    for item in reversed(items):  # do mais antigo para o mais novo
+                        if item["id"] in seen:
+                            continue
+                        if item["short"] or not is_recent(item["published"]):
+                            state["seen"].append(item["id"])
+                            continue
+                        new.append(item)
+
+                    if not new:
+                        save_state(state)
+                        report.append(f"✔️ {author or ref}: sem novidades")
+                        continue
+
+                    videos = [
+                        {
+                            "url": f"https://www.youtube.com/watch?v={i['id']}",
+                            "title": i["title"] or "Assistir no YouTube",
+                            "author": author,
+                        }
+                        for i in new
+                    ]
+                    await send_youtube_post(bot, CHANNEL_ID, videos)
+                    state["seen"] += [i["id"] for i in new]
+                    save_state(state)
+                    report.append(f"✅ {author or ref}: publiquei {len(new)} vídeo(s)")
+                    log.info("Publicado automaticamente: %s", [v["title"] for v in videos])
+
+                    for uid in ADMIN_IDS:
+                        try:
+                            await bot.send_message(
+                                uid,
+                                "📢 Publiquei automaticamente no canal:\n"
+                                + "\n".join(f"• {v['title']}" for v in videos),
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
+                except Exception:  # noqa: BLE001
+                    log.exception("Erro ao verificar o canal %s", ref)
+                    report.append(f"❌ {ref}: erro ao verificar (tento de novo depois)")
+    return "\n".join(report)
+
+
+async def watch_loop(app: Application):
+    await asyncio.sleep(10)
+    while True:
+        try:
+            await check_channels(app.bot)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            log.exception("Erro na verificação automática")
+        await asyncio.sleep(YT_CHECK_MINUTES * 60)
+
+
+async def post_init(app: Application):
+    if YT_CHANNELS:
+        app.bot_data["watch_task"] = asyncio.create_task(watch_loop(app))
+        log.info(
+            "Monitorando %d canal(is) do YouTube a cada %d min.",
+            len(YT_CHANNELS), YT_CHECK_MINUTES,
+        )
+
+
+async def post_shutdown(app: Application):
+    task = app.bot_data.get("watch_task")
+    if task:
+        task.cancel()
+
+
 # ──────────────────────────────────────────────────────────────
 #  HANDLERS
 # ──────────────────────────────────────────────────────────────
@@ -283,6 +483,14 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Comandos: /cancelar para recomeçar.",
         parse_mode=ParseMode.HTML,
     )
+
+
+async def verificar(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+    wait = await update.message.reply_text("🔎 Verificando os canais do YouTube...")
+    result = await check_channels(context.bot)
+    await wait.edit_text(result)
 
 
 async def cancelar(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -424,9 +632,13 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def main():
-    app = Application.builder().token(BOT_TOKEN).build()
+    app = (
+        Application.builder().token(BOT_TOKEN)
+        .post_init(post_init).post_shutdown(post_shutdown).build()
+    )
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("cancelar", cancelar))
+    app.add_handler(CommandHandler("verificar", verificar))
     app.add_handler(MessageHandler(filters.VIDEO | filters.Document.VIDEO, receive_media))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, receive_text))
     app.add_handler(CallbackQueryHandler(buttons))
